@@ -1,0 +1,341 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id              String    @id @default(cuid())
+  email           String    @unique
+  password        String
+  firstName       String?
+  lastName        String?
+  role            UserRole  @default(DEVELOPER)
+  isActive        Boolean   @default(true)
+  emailVerifiedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  // Relaciones existentes
+  createdProjects Project[] @relation("CreatedBy")
+  reports         Report[]  @relation("GeneratedBy")
+  tokens          Token[]
+
+  // Lados opuestos nombrados
+  notifications Notification[]  @relation("User_Notifications")
+  activities    Activity[]      @relation("User_Activities")
+  memberships   ProjectMember[] @relation("User_Memberships")
+
+  @@map("users")
+}
+
+model Project {
+  id          String        @id @default(cuid())
+  name        String
+  description String?
+  status      ProjectStatus @default(ACTIVE)
+  createdById String
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  // Relaciones existentes
+  createdBy    User           @relation("CreatedBy", fields: [createdById], references: [id])
+  requirements Requirement[]
+  tests        Test[]
+  reports      Report[]
+  traceability Traceability[]
+
+  // Lados opuestos nombrados
+  members       ProjectMember[] @relation("Project_Members")
+  activityLogs  ActivityLog[]   @relation("Project_ActivityLogs")
+  notifications Notification[]  @relation("Project_Notifications")
+  activities    Activity[]      @relation("Project_Activities")
+
+  @@index([createdById])
+  @@map("projects")
+}
+
+model Requirement {
+  id                 String              @id @default(cuid())
+  projectId          String
+  code               String // REQ-001, REQ-002, etc.
+  title              String
+  description        String?
+  priority           RequirementPriority @default(MEDIUM)
+  status             RequirementStatus   @default(DRAFT)
+  acceptanceCriteria String?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  deleteAt           DateTime?
+
+  // Relaciones
+  project      Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  traceability Traceability[]
+
+  @@unique([projectId, code])
+  @@index([projectId, priority, status])
+  @@index([projectId, createdAt])
+  @@index([projectId, updatedAt])
+  @@map("requirements")
+}
+
+model Test {
+  id          String     @id @default(cuid())
+  projectId   String
+  name        String
+  description String?
+  testType    TestType   @default(UNIT)
+  status      TestStatus @default(PENDING)
+  filePath    String?
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+  deleteAt    DateTime?
+
+  // Relaciones
+  project      Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  traceability Traceability[]
+
+  @@index([projectId, status, testType])
+  @@index([projectId, createdAt])
+  @@index([projectId, updatedAt])
+  @@map("tests")
+}
+
+model Traceability {
+  id                 String   @id @default(cuid())
+  requirementId      String
+  testId             String
+  projectId          String
+  coveragePercentage Float    @default(0)
+  notes              String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  // Relaciones
+  requirement Requirement @relation(fields: [requirementId], references: [id], onDelete: Cascade)
+  test        Test        @relation(fields: [testId], references: [id], onDelete: Cascade)
+  project     Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([requirementId, testId])
+  @@index([projectId])
+  @@index([projectId, updatedAt])
+  @@map("traceability")
+}
+
+model Report {
+  id            String     @id @default(cuid())
+  projectId     String
+  generatedById String
+  reportType    ReportType @default(COVERAGE)
+  reportData    Json
+  fileName      String?
+  createdAt     DateTime   @default(now())
+
+  // Relaciones
+  project     Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  generatedBy User    @relation("GeneratedBy", fields: [generatedById], references: [id])
+
+  @@index([projectId, createdAt])
+  @@index([generatedById, createdAt])
+  @@map("reports")
+}
+
+model Token {
+  id        String    @id @default(cuid())
+  userId    String
+  type      TokenType
+  tokenHash String
+  expiresAt DateTime
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@index([expiresAt])
+  @@map("tokens")
+}
+
+// Enums principales
+enum UserRole {
+  ADMIN
+  QA
+  DEVELOPER
+}
+
+enum ProjectStatus {
+  ACTIVE
+  INACTIVE
+  COMPLETED
+}
+
+enum RequirementPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum RequirementStatus {
+  DRAFT
+  APPROVED
+  IMPLEMENTED
+  TESTED
+}
+
+enum TestType {
+  UNIT
+  INTEGRATION
+  FUNCTIONAL
+  PERFORMANCE
+}
+
+enum TestStatus {
+  PENDING
+  PASSED
+  FAILED
+  SKIPPED
+}
+
+enum ReportType {
+  COVERAGE
+  TRACEABILITY
+  SUMMARY
+}
+
+enum TokenType {
+  REFRESH
+  EMAIL_VERIFY
+  PASSWORD_RESET
+}
+
+// Enums de actividad unificados
+enum ActivityEntity {
+  PROJECT
+  REQUIREMENT
+  TEST
+  TRACEABILITY
+  REPORT
+  AUTH
+  SYSTEM
+  USER
+}
+
+enum ActivityAction {
+  CREATE
+  UPDATE
+  DELETE
+  LINK
+  UNLINK
+  IMPORT
+  EXPORT
+  LOGIN
+  LOGOUT
+  GENERATE
+  VERIFY_EMAIL
+  REQUEST_RESET
+  RESET_PASSWORD
+}
+
+model ActivityLog {
+  id         String         @id @default(cuid())
+  projectId  String?
+  entityType ActivityEntity
+  entityId   String?
+  action     ActivityAction
+  message    String?
+  meta       Json?
+  userId     String?
+  userEmail  String?
+  ip         String?
+  createdAt  DateTime       @default(now())
+
+  // Relación nombrada + lado opuesto en Project.activityLogs
+  project Project? @relation("Project_ActivityLogs", fields: [projectId], references: [id], onDelete: SetNull)
+
+  @@index([projectId, createdAt])
+  @@index([entityType, entityId])
+  @@map("activity_logs")
+}
+
+enum NotificationLevel {
+  INFO
+  WARNING
+  ERROR
+  SUCCESS
+}
+
+enum NotificationType {
+  REQUIREMENT_CRITICAL
+  TEST_FAILED
+  REPORT_READY
+  GENERAL
+}
+
+model Notification {
+  id        String            @id @default(cuid())
+  projectId String?
+  userId    String?
+  type      NotificationType
+  level     NotificationLevel @default(INFO)
+  title     String
+  message   String?
+  isRead    Boolean           @default(false)
+  createdAt DateTime          @default(now())
+
+  // Relaciones nombradas + lados opuestos en Project.notifications y User.notifications
+  project Project? @relation("Project_Notifications", fields: [projectId], references: [id], onDelete: SetNull)
+  user    User?    @relation("User_Notifications", fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, isRead, createdAt])
+  @@index([projectId, createdAt])
+  @@map("notifications")
+}
+
+model Activity {
+  id         String         @id @default(cuid())
+  projectId  String?
+  userId     String?
+  entityType ActivityEntity
+  entityId   String?
+  action     ActivityAction
+  message    String
+  meta       Json?
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime       @default(now())
+
+  // Relaciones nombradas + lados opuestos en Project.activities y User.activities
+  project Project? @relation("Project_Activities", fields: [projectId], references: [id], onDelete: SetNull)
+  user    User?    @relation("User_Activities", fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([projectId, createdAt])
+  @@index([userId, createdAt])
+  @@index([entityType, action, createdAt])
+  @@map("activities")
+}
+
+enum ProjectRole {
+  OWNER
+  MAINTAINER
+  CONTRIBUTOR
+  VIEWER
+}
+
+model ProjectMember {
+  id        String      @id @default(cuid())
+  projectId String
+  userId    String
+  role      ProjectRole @default(CONTRIBUTOR)
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  // Relaciones nombradas + lados opuestos en Project.members y User.memberships
+  project Project @relation("Project_Members", fields: [projectId], references: [id], onDelete: Cascade)
+  user    User    @relation("User_Memberships", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, userId])
+  @@map("project_members")
+}

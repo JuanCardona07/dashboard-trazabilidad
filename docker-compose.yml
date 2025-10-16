@@ -1,0 +1,74 @@
+services:
+  db:
+    image: postgres:16
+    ports:
+      - "5433:5432"
+    environment:
+      TZ: America/Bogota
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: trazabilidad_db
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d trazabilidad_db || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file:
+      - ./backend/.env.docker
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/trazabilidad_db
+      TZ: America/Bogota
+      PORT: "5000"
+      NODE_ENV: "production"
+      FRONTEND_URL: "http://localhost:8080"
+      PUPPETEER_EXECUTABLE_PATH: "/usr/bin/chromium"
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5000/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+  api-test:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        OMIT_DEV_DEPS: "false"
+    env_file:
+      - ./backend/.env.test
+    environment:
+      NODE_ENV: "test"
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/trazabilidad_db_test?schema=public
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["sh","-lc","npm test"]
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: /api
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
