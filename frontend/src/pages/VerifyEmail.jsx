@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { useSearchParams, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import api from "../api/client";
 import { useToast } from "../context/ToastContext";
+
+const LOGIN_PATH = "/login";
 
 export default function VerifyEmail() {
   const [search] = useSearchParams();
@@ -23,50 +25,49 @@ export default function VerifyEmail() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState(mode === "verify" ? "loading" : "idle");
 
-  // VERIFICAR EMAIL (mode=verify)
   useEffect(() => {
     if (mode !== "verify") return;
+    let mounted = true;
+
     (async () => {
       if (!token || !uid) {
+        if (!mounted) return;
         setStatus("error");
         return;
       }
       try {
         await api.get("/api/auth/verify-email", { params: { token, uid } });
+        if (!mounted) return;
         setStatus("ok");
         toast.success("Email verificado");
         setTimeout(() => navigate("/projects"), 1200);
-      } catch {
+      } catch (err) {
+        if (!mounted) return;
         setStatus("error");
         toast.error("No se pudo verificar el email");
       }
     })();
+
+    return () => {
+      mounted = false;
+    };
   }, [mode, token, uid, navigate, toast]);
 
-  // SOLICITAR RESET (mode=request)
   async function handleRequestReset(e) {
     e.preventDefault();
     if (!email) return toast.error("Ingresa tu email");
     setBusy(true);
     try {
       const { data } = await api.post("/api/auth/request-reset", { email });
-      toast.success(
-        data?.message || "Enviamos instrucciones si el email existe"
-      );
-      // En dev te muestro el enlace directo para probar rápido
-      if (data?.devUrl) {
-        console.info("URL de prueba reset:", data.devUrl);
-      }
+      toast.success(data?.message || "Enviamos instrucciones si el email existe");
+      if (data?.devUrl) console.info("URL de prueba reset:", data.devUrl);
     } catch (err) {
-      toast.error(
-        err?.response?.data?.message || "No se pudo enviar el enlace"
-      );
+      toast.error(err?.response?.data?.message || "No se pudo enviar el enlace");
     } finally {
       setBusy(false);
     }
   }
 
-  // APLICAR NUEVA CONTRASEÑA (mode=reset)
   async function handleReset(e) {
     e.preventDefault();
     if (!token || !uid) return toast.error("Enlace inválido. Pide uno nuevo.");
@@ -81,17 +82,41 @@ export default function VerifyEmail() {
         newPassword: p1,
       });
       toast.success("Contraseña actualizada. Inicia sesión.");
-      navigate("/auth");
+      navigate(LOGIN_PATH);
     } catch (err) {
-      toast.error(
-        err?.response?.data?.message || "No se pudo actualizar la contraseña"
-      );
+      toast.error(err?.response?.data?.message || "No se pudo actualizar la contraseña");
     } finally {
       setBusy(false);
     }
   }
 
-  // UI por modo
+  const Loader = ({ label = "Procesando…" }) => (
+    <div className="flex items-center gap-3 text-gray-600">
+      <svg
+        className="animate-spin h-5 w-5 text-gray-600"
+        xmlns="http://www.w3.org/2000/svg"
+        fill="none"
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+      >
+        <circle
+          className="opacity-25"
+          cx="12"
+          cy="12"
+          r="10"
+          stroke="currentColor"
+          strokeWidth="4"
+        />
+        <path
+          className="opacity-75"
+          fill="currentColor"
+          d="M4 12a8 8 0 018-8v4l3-3-3-3v4a8 8 0 018 8h-4l3 3-3 3h4a8 8 0 01-8 8v-4l-3 3 3 3v-4a8 8 0 01-8-8z"
+        />
+      </svg>
+      <span>{label}</span>
+    </div>
+  );
+
   return (
     <div className="max-w-md mx-auto p-6">
       <h1 className="text-2xl font-semibold mb-4">
@@ -102,18 +127,40 @@ export default function VerifyEmail() {
           : "Restablecer contraseña"}
       </h1>
 
-      {/* VERIFY */}
       {mode === "verify" && (
         <>
-          {status === "loading" && <div>Verificando…</div>}
+          {status === "loading" && (
+            <div className="p-4 rounded-lg border bg-white">
+              <Loader label="Verificando…" />
+            </div>
+          )}
+
           {status === "ok" && (
             <div className="rounded-xl border bg-emerald-50 text-emerald-900 p-4">
               ¡Listo! Tu email ha sido verificado. Redirigiendo…
             </div>
           )}
+
           {status === "error" && (
-            <div className="rounded-xl border bg-red-50 text-red-700 p-4">
-              Enlace inválido o expirado. Solicita uno nuevo desde tu cuenta.
+            <div className="rounded-xl border bg-red-50 text-red-700 p-4 space-y-3">
+              <div>Enlace inválido o expirado.</div>
+              <div className="text-sm text-gray-700">
+                Puedes solicitar un nuevo enlace o volver a iniciar sesión.
+              </div>
+              <div className="flex gap-2 mt-2">
+                <Link
+                  to="/"
+                  className="px-3 py-1 rounded border text-sm hover:bg-gray-50"
+                >
+                  Volver al inicio
+                </Link>
+                <Link
+                  to={LOGIN_PATH}
+                  className="px-3 py-1 rounded bg-gray-900 text-white text-sm"
+                >
+                  Volver a iniciar sesión
+                </Link>
+              </div>
             </div>
           )}
         </>
@@ -122,7 +169,7 @@ export default function VerifyEmail() {
       {/* REQUEST */}
       {mode === "request" && (
         <form onSubmit={handleRequestReset} className="space-y-4">
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm text-gray-600">
             Ingresa tu correo y te enviaremos un enlace para restablecer tu
             contraseña.
           </p>
@@ -139,20 +186,22 @@ export default function VerifyEmail() {
           >
             {busy ? "Enviando…" : "Enviar enlace"}
           </button>
-          <button
-            type="button"
-            onClick={() => navigate("/auth")}
-            className="text-sm underline"
-          >
-            Volver a iniciar sesión
-          </button>
+
+          <div className="flex justify-between items-center">
+            <Link to={LOGIN_PATH} className="text-sm underline">
+              Volver a iniciar sesión
+            </Link>
+            <Link to="/" className="text-sm text-gray-600">
+              Volver al inicio
+            </Link>
+          </div>
         </form>
       )}
 
       {/* RESET */}
       {mode === "reset" && (
         <form onSubmit={handleReset} className="space-y-4">
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm text-gray-600">
             Ingresa tu nueva contraseña. Este enlace expira en poco tiempo.
           </p>
           <input
@@ -175,13 +224,15 @@ export default function VerifyEmail() {
           >
             {busy ? "Actualizando…" : "Actualizar contraseña"}
           </button>
-          <button
-            type="button"
-            onClick={() => navigate("/auth")}
-            className="text-sm underline"
-          >
-            Volver a iniciar sesión
-          </button>
+
+          <div className="flex justify-between items-center">
+            <Link to={LOGIN_PATH} className="text-sm underline">
+              Volver a iniciar sesión
+            </Link>
+            <Link to="/" className="text-sm text-gray-600">
+              Volver al inicio
+            </Link>
+          </div>
         </form>
       )}
     </div>

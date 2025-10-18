@@ -1,212 +1,123 @@
+const { PrismaClient, ActivityAction, ActivityEntity } = require("@prisma/client");
 const Joi = require("joi");
-const fs = require("fs/promises");
-const fsSync = require("fs");
-const path = require("path");
-const prisma = require("../prismaClient");
-const { ensureDir, htmlToPdfFile, htmlToPdfBuffer } = require("../utils/pdf");
+const prisma = new PrismaClient();
+
+const { parseOrder } = require("../utils/pagination");
+const { logActivity } = require("../utils/activity");
 const { ensureProjectRole } = require("../utils/permissions");
+const { toCsv, parseCsv } = require("../utils/csv");
 const { broadcast } = require("../eventsHub");
 
-const renderCoverageHTML = require("../templates/coverageReportTemplate");
-const renderMatrixHTML = require("../templates/matrixReportTemplate");
-
-const UPLOAD_PATH = process.env.UPLOAD_PATH || path.join(__dirname, "..", "uploads");
-const REPORTS_DIR = path.join(UPLOAD_PATH, "reports");
-
-(async () => {
-  try {
-    await ensureDir(REPORTS_DIR);
-  } catch (e) {
-    console.warn("No se pudo asegurar REPORTS_DIR en boot:", e?.message || e);
-  }
-})();
-
-const projectQ = Joi.object({ projectId: Joi.string().required() });
-
-const generateQ = Joi.object({
+// Schemas de validación
+const createQ = Joi.object({
   projectId: Joi.string().required(),
-  format: Joi.string().valid("json", "pdf").default("json"),
+  code: Joi.string().trim().min(1).max(50).required(),
+  title: Joi.string().trim().min(2).max(255).required(),
+  description: Joi.string().allow("", null).max(2000),
+  priority: Joi.string()
+    .valid("LOW", "MEDIUM", "HIGH", "CRITICAL")
+    .default("MEDIUM"),
+  status: Joi.string()
+    .valid("DRAFT", "APPROVED", "IMPLEMENTED", "TESTED")
+    .default("DRAFT"),
+  acceptanceCriteria: Joi.string().allow("", null).max(2000),
 });
 
-async function computeCoverage(projectId) {
-  const [requirements, tests, links] = await Promise.all([
-    prisma.requirement.findMany({
-      where: { projectId, deletedAt: null },
-      select: {
-        id: true,
-        priority: true,
-        status: true,
-        code: true,
-        title: true,
-      },
-    }),
-    prisma.test.findMany({
-      where: { projectId, deletedAt: null },
-      select: { id: true, status: true, name: true, testType: true },
-    }),
-    prisma.traceability.findMany({
-      where: { projectId },
-      select: { requirementId: true, testId: true },
-      include: { test: { select: { status: true } } },
-    }),
-  ]);
+const updateQ = Joi.object({
+  code: Joi.string().trim().min(1).max(50),
+  title: Joi.string().trim().min(2).max(255),
+  description: Joi.string().allow("", null).max(2000),
+  priority: Joi.string().valid("LOW", "MEDIUM", "HIGH", "CRITICAL"),
+  status: Joi.string().valid("DRAFT", "APPROVED", "IMPLEMENTED", "TESTED"),
+  acceptanceCriteria: Joi.string().allow("", null).max(2000),
+});
 
-  const totalReq = requirements.length;
-  const totalTests = tests.length;
+const listQ = Joi.object({
+  projectId: Joi.string().required(),
+  page: Joi.number().integer().min(1).default(1),
+  pageSize: Joi.number().integer().min(1).max(100).default(10),
+  search: Joi.string().allow("", null),
+  priorities: [Joi.string(), Joi.array().items(Joi.string())],
+  statuses: [Joi.string(), Joi.array().items(Joi.string())],
+  createdFrom: Joi.date().iso(),
+  createdTo: Joi.date().iso(),
+  updatedFrom: Joi.date().iso(),
+  updatedTo: Joi.date().iso(),
+  includeDeleted: Joi.boolean().default(false),
+  sort: Joi.string().valid("createdAt", "updatedAt", "priority", "status", "code", "title"),
+  order: Joi.string().valid("asc", "desc"),
+  format: Joi.string().valid("csv").insensitive(),
+  columns: Joi.string().allow("", null),
+});
 
-  const coveredReqIds = new Set(links.map((l) => l.requirementId));
-  const reqWithLinks = requirements.filter((r) => coveredReqIds.has(r.id)).length;
+const importQ = Joi.object({
+  projectId: Joi.string().required(),
+  mode: Joi.string().valid("create", "upsert", "skip-duplicates").default("skip-duplicates"),
+});
 
-  const coveragePercent = totalReq
-    ? Math.round((reqWithLinks * 10000) / totalReq) / 100
-    : 0;
+const bulkUpdateQ = Joi.object({
+  projectId: Joi.string().required(),
+  items: Joi.array()
+    .items(
+      Joi.object({
+        id: Joi.string().required(),
+        code: Joi.string().trim().max(50),
+        title: Joi.string().trim().max(255),
+        description: Joi.string().allow("", null).max(2000),
+        priority: Joi.string().valid("LOW", "MEDIUM", "HIGH", "CRITICAL"),
+        status: Joi.string().valid("DRAFT", "APPROVED", "IMPLEMENTED", "TESTED"),
+        acceptanceCriteria: Joi.string().allow("", null).max(2000),
+      })
+    )
+    .required(),
+});
 
-  const coveredByPassedReqIds = new Set(
-    links
-      .filter((l) => l.test?.status === "PASSED")
-      .map((l) => l.requirementId)
-  );
-  const reqWithPassed = requirements.filter((r) =>
-    coveredByPassedReqIds.has(r.id)
-  ).length;
+const bulkDeleteQ = Joi.object({
+  projectId: Joi.string().required(),
+  ids: Joi.array().items(Joi.string()).required(),
+  hard: Joi.boolean().default(false),
+});
 
-  const passedCoveragePercent = totalReq
-    ? Math.round((reqWithPassed * 10000) / totalReq) / 100
-    : 0;
+const DEFAULT_ORDER = [{ updatedAt: "desc" }];
+const EXPORT_LIMIT = Number(process.env.EXPORT_LIMIT || 10000);
 
-  const byPriority = ["LOW", "MEDIUM", "HIGH", "CRITICAL"].map((p) => {
-    const reqs = requirements.filter((r) => r.priority === p);
-    const withLinks = reqs.filter((r) => coveredReqIds.has(r.id));
-    const withPassed = reqs.filter((r) => coveredByPassedReqIds.has(r.id));
-    return {
-      priority: p,
-      requirements: reqs.length,
-      withLinks: withLinks.length,
-      withPassed: withPassed.length,
-      coveragePercent: reqs.length
-        ? Math.round((withLinks.length * 10000) / reqs.length) / 100
-        : 0,
-      passedCoveragePercent: reqs.length
-        ? Math.round((withPassed.length * 10000) / reqs.length) / 100
-        : 0,
-    };
-  });
-
-  const byTestType = ["UNIT", "INTEGRATION", "E2E", "PERFORMANCE"].map((type) => ({
-    testType: type,
-    count: tests.filter((t) => t.testType === type).length,
-  }));
-
-  return {
-    totals: {
-      requirements: totalReq,
-      tests: totalTests,
-      links: links.length,
-      requirementsWithLinks: reqWithLinks,
-      coveragePercent,
-      requirementsWithPassed: reqWithPassed,
-      passedCoveragePercent,
-    },
-    byPriority,
-    byTestType,
-    requirementStatus: ["DRAFT", "APPROVED", "IMPLEMENTED", "TESTED"].map((s) => ({
-      status: s,
-      count: requirements.filter((r) => r.status === s).length,
-    })),
-    testStatus: ["PENDING", "PASSED", "FAILED", "SKIPPED"].map((s) => ({
-      status: s,
-      count: tests.filter((t) => t.status === s).length,
-    })),
-  };
-}
-
-exports.generateCoverage = async (req, res) => {
-  try {
-    const { error, value } = generateQ.validate(req.body);
-    if (error) {
-      return res.status(400).json({
-        success: false,
-        message: error.details[0].message,
-      });
-    }
-
-    const { projectId, format } = value;
-    const project = await ensureProjectRole(prisma, req, res, projectId, "VIEWER");
-    if (!project) return;
-
-    const metrics = await computeCoverage(projectId);
-    const userId = req.user?.userId || req.user?.id || null;
-
-    let report = await prisma.report.create({
-      data: {
-        projectId,
-        generatedById: userId,
-        reportType: "COVERAGE",
-        reportData: metrics,
-        fileName: null,
-      },
-    });
-
-    try {
-      broadcast("report_created", {
-        projectId,
-        id: report.id,
-        reportType: report.reportType,
-        createdAt: report.createdAt,
-        formatRequested: format,
-      });
-    } catch (e) {
-      console.warn("SSE broadcast failed:", e);
-    }
-
-    if (format === "pdf") {
-      try {
-        await ensureDir(REPORTS_DIR);
-      } catch (e) {
-        console.warn("Could not ensure REPORTS_DIR:", e);
-      }
-
-      const html = renderCoverageHTML({
-        project,
-        metrics,
-        generatedAt: new Date().toISOString(),
-      });
-
-      const filename = `coverage_${projectId}_${report.id}.pdf`;
-      const outFile = path.join(REPORTS_DIR, filename);
-
-      await htmlToPdfFile(html, outFile);
-
-      report = await prisma.report.update({
-        where: { id: report.id },
-        data: { fileName: filename },
-      });
-
-      try {
-        broadcast("report_pdf_ready", {
-          projectId,
-          reportId: report.id,
-          fileName: report.fileName,
-          at: new Date().toISOString(),
-        });
-      } catch (e) {
-        console.warn("SSE broadcast failed:", e);
-      }
-    }
-
-    res.status(201).json({ success: true, data: report });
-  } catch (e) {
-    console.error("generateCoverage error:", e);
-    res.status(500).json({
-      success: false,
-      message: "Error generando reporte",
-    });
-  }
+const REQ_COLUMNS = {
+  code: { label: "Código", select: true },
+  title: { label: "Título", select: true },
+  description: { label: "Descripción", select: true },
+  priority: { label: "Prioridad", select: true },
+  status: { label: "Estado", select: true },
+  acceptanceCriteria: { label: "Criterios de Aceptación", select: true },
+  createdAt: { label: "Creado", select: true },
+  updatedAt: { label: "Actualizado", select: true },
 };
 
-exports.listByProject = async (req, res) => {
+// Funciones auxiliares
+const getArr = (v) =>
+  !v ? undefined : Array.isArray(v) ? v : String(v).split(",").map((s) => s.trim()).filter(Boolean);
+
+const normalizePriority = (s) => {
+  const up = String(s || "").trim().toUpperCase();
+  return ["LOW", "MEDIUM", "HIGH", "CRITICAL"].includes(up) ? up : undefined;
+};
+
+const normalizeStatus = (s) => {
+  const up = String(s || "").trim().toUpperCase();
+  return ["DRAFT", "APPROVED", "IMPLEMENTED", "TESTED"].includes(up) ? up : undefined;
+};
+
+const resolveReqHeaders = (columnsParam) => {
+  const all = Object.entries(REQ_COLUMNS).map(([key, v]) => ({ key, label: v.label }));
+  if (!columnsParam) return all;
+
+  const req = String(columnsParam).split(",").map((s) => s.trim()).filter(Boolean);
+  const final = req.filter((k) => REQ_COLUMNS[k]).map((k) => ({ key: k, label: REQ_COLUMNS[k].label }));
+  return final.length ? final : all;
+};
+
+exports.list = async (req, res) => {
   try {
-    const { error, value } = projectQ.validate(req.query);
+    const { error, value } = listQ.validate(req.query);
     if (error) {
       return res.status(400).json({
         success: false,
@@ -214,394 +125,496 @@ exports.listByProject = async (req, res) => {
       });
     }
 
-    const ok = await ensureProjectRole(prisma, req, res, value.projectId, "VIEWER");
+    const {
+      projectId, page, pageSize, search, priorities, statuses,
+      createdFrom, createdTo, updatedFrom, updatedTo,
+      sort, order, format, includeDeleted, columns,
+    } = value;
+
+    const ok = await ensureProjectRole(prisma, req, res, projectId, "VIEWER");
     if (!ok) return;
 
-    const reports = await prisma.report.findMany({
-      where: { projectId: value.projectId },
-      orderBy: { createdAt: "desc" },
-      select: {
-        id: true,
-        reportType: true,
-        createdAt: true,
-        fileName: true,
-        generatedBy: { select: { email: true } },
-      },
-    });
+    const orderBy = parseOrder(sort, order, ["createdAt", "updatedAt", "priority", "status", "code", "title"]) || DEFAULT_ORDER;
 
-    res.json({ success: true, data: reports });
-  } catch (e) {
-    console.error("listByProject error:", e);
-    res.status(500).json({
-      success: false,
-      message: "Error listando reportes",
+    const where = {
+      projectId,
+      ...(includeDeleted ? {} : { deletedAt: null }),
+      ...(search && {
+        OR: [
+          { code: { contains: search, mode: "insensitive" } },
+          { title: { contains: search, mode: "insensitive" } },
+          { description: { contains: search, mode: "insensitive" } },
+        ],
+      }),
+      ...(getArr(priorities)?.length && { priority: { in: getArr(priorities) } }),
+      ...(getArr(statuses)?.length && { status: { in: getArr(statuses) } }),
+      ...(createdFrom || createdTo ? {
+        createdAt: {
+          ...(createdFrom && { gte: new Date(createdFrom) }),
+          ...(createdTo && { lte: new Date(createdTo) }),
+        },
+      } : {}),
+      ...(updatedFrom || updatedTo ? {
+        updatedAt: {
+          ...(updatedFrom && { gte: new Date(updatedFrom) }),
+          ...(updatedTo && { lte: new Date(updatedTo) }),
+        },
+      } : {}),
+    };
+
+    // Exportación CSV
+    if ((format || "").toLowerCase() === "csv") {
+      const headers = resolveReqHeaders(columns);
+      const select = headers.reduce((acc, h) => ((acc[h.key] = true), acc), {});
+      const rows = await prisma.requirement.findMany({ where, orderBy, take: EXPORT_LIMIT, select });
+      const csv = toCsv(rows, headers);
+
+      const timestamp = new Date().toISOString().slice(0, 19).replace(/:/g, "-");
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="requirements_${projectId}_${timestamp}.csv"`);
+
+      try {
+        await logActivity(prisma, {
+          req, projectId,
+          entityType: ActivityEntity.REQUIREMENT,
+          action: ActivityAction.EXPORT,
+          message: `Export CSV de ${rows.length} requisitos`,
+          meta: { count: rows.length, columns: headers.map((h) => h.key) },
+        });
+        broadcast("requirements_exported", { projectId, count: rows.length });
+      } catch (e) {
+        console.warn("activity/sse export CSV:", e?.message || e);
+      }
+
+      return res.status(200).send(csv);
+    }
+
+    // Respuesta JSON paginada
+    const [total, rows] = await Promise.all([
+      prisma.requirement.count({ where }),
+      prisma.requirement.findMany({
+        where, orderBy,
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        select: {
+          id: true, code: true, title: true, description: true,
+          priority: true, status: true, acceptanceCriteria: true,
+          createdAt: true, updatedAt: true, deletedAt: true,
+        },
+      }),
+    ]);
+
+    return res.json({
+      success: true,
+      data: rows,
+      pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
     });
+  } catch (e) {
+    console.error("requirements.list error:", e);
+    return res.status(500).json({ success: false, message: "Error listando requisitos" });
   }
 };
 
 exports.getById = async (req, res) => {
   try {
-    const report = await prisma.report.findUnique({
+    const requirement = await prisma.requirement.findUnique({
       where: { id: req.params.id },
-      include: { generatedBy: { select: { email: true } } },
+      include: { project: { select: { createdById: true } } },
     });
 
-    if (!report) {
-      return res.status(404).json({
-        success: false,
-        message: "Reporte no encontrado",
-      });
+    if (!requirement) {
+      return res.status(404).json({ success: false, message: "Requisito no encontrado" });
     }
 
-    const ok = await ensureProjectRole(prisma, req, res, report.projectId, "VIEWER");
+    const ok = await ensureProjectRole(prisma, req, res, requirement.projectId, "VIEWER");
     if (!ok) return;
 
-    res.json({ success: true, data: report });
+    const { project, ...data } = requirement;
+    return res.json({ success: true, data });
   } catch (e) {
-    console.error("getById error:", e);
-    res.status(500).json({
-      success: false,
-      message: "Error obteniendo reporte",
-    });
+    console.error("requirements.getById error:", e);
+    return res.status(500).json({ success: false, message: "Error obteniendo requisito" });
   }
 };
 
-exports.downloadJson = async (req, res) => {
+exports.create = async (req, res) => {
   try {
-    const report = await prisma.report.findUnique({
-      where: { id: req.params.id },
-    });
-
-    if (!report) {
-      return res.status(404).json({
-        success: false,
-        message: "Reporte no encontrado",
-      });
+    const { error, value } = createQ.validate(req.body);
+    if (error) {
+      return res.status(400).json({ success: false, message: error.details[0].message });
     }
 
-    const ok = await ensureProjectRole(prisma, req, res, report.projectId, "VIEWER");
+    const ok = await ensureProjectRole(prisma, req, res, value.projectId, "CONTRIBUTOR");
     if (!ok) return;
 
-    const filename = `report_${report.reportType.toLowerCase()}_${report.id}.json`;
-    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.send(JSON.stringify(report.reportData, null, 2));
+    const item = await prisma.requirement.create({ data: value });
+
+    try {
+      await logActivity(prisma, {
+        req, projectId: value.projectId,
+        entityType: ActivityEntity.REQUIREMENT,
+        entityId: item.id,
+        action: ActivityAction.CREATE,
+        message: `Requisito creado: ${item.code} — ${item.title}`,
+      });
+      broadcast("requirement_created", { projectId: value.projectId, id: item.id, code: item.code, title: item.title });
+
+      if (item.priority === "CRITICAL") {
+        broadcast("requirement_critical", { projectId: item.projectId, id: item.id, code: item.code, title: item.title });
+      }
+    } catch (e) {
+      console.warn("activity/sse create:", e?.message || e);
+    }
+
+    return res.status(201).json({ success: true, data: item });
   } catch (e) {
-    console.error("downloadJson error:", e);
-    res.status(500).json({
-      success: false,
-      message: "Error descargando JSON",
-    });
+    console.error("requirements.create error:", e);
+    return res.status(500).json({ success: false, message: "Error creando requisito" });
   }
 };
 
-exports.downloadPdf = async (req, res) => {
+exports.update = async (req, res) => {
   try {
-    const report = await prisma.report.findUnique({
-      where: { id: req.params.id },
-    });
-
-    if (!report) {
-      return res.status(404).json({
-        success: false,
-        message: "Reporte no encontrado",
-      });
+    const { error, value } = updateQ.validate(req.body);
+    if (error) {
+      return res.status(400).json({ success: false, message: error.details[0].message });
     }
 
-    const project = await ensureProjectRole(
-      prisma,
-      req,
-      res,
-      report.projectId,
-      "VIEWER"
-    );
-    if (!project) return;
+    const current = await prisma.requirement.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, code: true, title: true, priority: true, projectId: true },
+    });
 
-    const filename = report.fileName || `coverage_${report.projectId}_${report.id}.pdf`;
-    const filePath = path.join(REPORTS_DIR, filename);
+    if (!current) {
+      return res.status(404).json({ success: false, message: "Requisito no encontrado" });
+    }
 
-    // Generar PDF si no existe
-    if (!fsSync.existsSync(filePath)) {
-      await ensureDir(REPORTS_DIR);
-      const html = renderCoverageHTML({
-        project,
-        metrics: report.reportData,
-        generatedAt: report.createdAt?.toISOString() || new Date().toISOString(),
+    const ok = await ensureProjectRole(prisma, req, res, current.projectId, "CONTRIBUTOR");
+    if (!ok) return;
+
+    const item = await prisma.requirement.update({ where: { id: req.params.id }, data: value });
+
+    try {
+      await logActivity(prisma, {
+        req, projectId: current.projectId,
+        entityType: ActivityEntity.REQUIREMENT,
+        entityId: current.id,
+        action: ActivityAction.UPDATE,
+        message: `Requisito actualizado: ${current.code}`,
+        meta: value,
+      });
+      broadcast("requirement_updated", { projectId: current.projectId, id: current.id, code: current.code, changes: value });
+
+      if (value.priority === "CRITICAL" || (current.priority !== "CRITICAL" && item.priority === "CRITICAL")) {
+        broadcast("requirement_critical", { projectId: current.projectId, id: current.id, code: current.code, title: current.title });
+      }
+    } catch (e) {
+      console.warn("activity/sse update:", e?.message || e);
+    }
+
+    return res.json({ success: true, data: item });
+  } catch (e) {
+    console.error("requirements.update error:", e);
+    return res.status(500).json({ success: false, message: "Error actualizando requisito" });
+  }
+};
+
+exports.remove = async (req, res) => {
+  try {
+    const current = await prisma.requirement.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, code: true, projectId: true },
+    });
+
+    if (!current) {
+      return res.status(404).json({ success: false, message: "Requisito no encontrado" });
+    }
+
+    const ok = await ensureProjectRole(prisma, req, res, current.projectId, "CONTRIBUTOR");
+    if (!ok) return;
+
+    await prisma.requirement.update({ where: { id: req.params.id }, data: { deletedAt: new Date() } });
+
+    try {
+      await logActivity(prisma, {
+        req, projectId: current.projectId,
+        entityType: ActivityEntity.REQUIREMENT,
+        entityId: current.id,
+        action: ActivityAction.DELETE,
+        message: `Requisito eliminado (soft): ${current.code}`,
+      });
+      broadcast("requirement_deleted", { projectId: current.projectId, id: current.id, code: current.code, mode: "soft" });
+    } catch (e) {
+      console.warn("activity/sse remove:", e?.message || e);
+    }
+
+    return res.json({ success: true, message: "Requisito eliminado" });
+  } catch (e) {
+    console.error("requirements.remove error:", e);
+    return res.status(500).json({ success: false, message: "Error eliminando requisito" });
+  }
+};
+
+exports.restore = async (req, res) => {
+  try {
+    const current = await prisma.requirement.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, code: true, projectId: true, deletedAt: true },
+    });
+
+    if (!current) {
+      return res.status(404).json({ success: false, message: "Requisito no encontrado" });
+    }
+
+    if (!current.deletedAt) {
+      return res.status(400).json({ success: false, message: "El requisito no está eliminado" });
+    }
+
+    const ok = await ensureProjectRole(prisma, req, res, current.projectId, "CONTRIBUTOR");
+    if (!ok) return;
+
+    const item = await prisma.requirement.update({ where: { id: req.params.id }, data: { deletedAt: null } });
+
+    try {
+      await logActivity(prisma, {
+        req, projectId: current.projectId,
+        entityType: ActivityEntity.REQUIREMENT,
+        entityId: current.id,
+        action: ActivityAction.UPDATE,
+        message: `Requisito restaurado: ${current.code}`,
+      });
+      broadcast("requirement_restored", { projectId: current.projectId, id: current.id, code: current.code });
+    } catch (e) {
+      console.warn("activity/sse restore:", e?.message || e);
+    }
+
+    return res.json({ success: true, data: item });
+  } catch (e) {
+    console.error("requirements.restore error:", e);
+    return res.status(500).json({ success: false, message: "Error restaurando requisito" });
+  }
+};
+
+exports.purge = async (req, res) => {
+  try {
+    const current = await prisma.requirement.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, code: true, projectId: true },
+    });
+
+    if (!current) {
+      return res.status(404).json({ success: false, message: "Requisito no encontrado" });
+    }
+
+    const ok = await ensureProjectRole(prisma, req, res, current.projectId, "MAINTAINER");
+    if (!ok) return;
+
+    await prisma.requirement.delete({ where: { id: req.params.id } });
+
+    try {
+      await logActivity(prisma, {
+        req, projectId: current.projectId,
+        entityType: ActivityEntity.REQUIREMENT,
+        entityId: current.id,
+        action: ActivityAction.DELETE,
+        message: `Requisito PURGADO (hard delete): ${current.code}`,
+      });
+      broadcast("requirement_purged", { projectId: current.projectId, id: current.id, code: current.code });
+    } catch (e) {
+      console.warn("activity/sse purge:", e?.message || e);
+    }
+
+    return res.json({ success: true, message: "Requisito purgado permanentemente" });
+  } catch (e) {
+    console.error("requirements.purge error:", e);
+    return res.status(500).json({ success: false, message: "Error purgando requisito" });
+  }
+};
+
+exports.importCsv = async (req, res) => {
+  try {
+    const { error, value } = importQ.validate(req.body);
+    if (error) {
+      return res.status(400).json({ success: false, message: error.details[0].message });
+    }
+
+    const { projectId, mode } = value;
+    const ok = await ensureProjectRole(prisma, req, res, projectId, "CONTRIBUTOR");
+    if (!ok) return;
+
+    if (!req.file) {
+      return res.status(400).json({ success: false, message: "Archivo CSV requerido" });
+    }
+
+    const { headers, rows } = parseCsv(req.file.buffer.toString("utf8"));
+    if (!rows.length) {
+      return res.json({ success: true, processed: 0, created: 0, updated: 0, skipped: 0 });
+    }
+
+    const mapKey = (h) => {
+      const k = String(h || "").trim();
+      if (REQ_COLUMNS[k]) return k;
+      const found = Object.entries(REQ_COLUMNS).find(([, v]) => v.label.toLowerCase() === k.toLowerCase());
+      return found ? found[0] : null;
+    };
+    const normalizedHeaders = headers.map(mapKey);
+
+    let created = 0, updated = 0, skipped = 0, processed = 0;
+
+    for (const r of rows) {
+      processed++;
+      const payload = {};
+
+      normalizedHeaders.forEach((key, idx) => {
+        if (!key || key === "createdAt" || key === "updatedAt") return;
+        const raw = r[headers[idx]];
+        if (raw === undefined) return;
+
+        if (key === "priority") payload.priority = normalizePriority(raw) || "MEDIUM";
+        else if (key === "status") payload.status = normalizeStatus(raw) || "DRAFT";
+        else payload[key] = raw || undefined;
       });
 
-      await htmlToPdfFile(html, filePath);
-      await prisma.report.update({
-        where: { id: report.id },
-        data: { fileName: filename },
+      if (!payload.code || !payload.title) {
+        skipped++;
+        continue;
+      }
+
+      const existing = await prisma.requirement.findFirst({
+        where: { projectId, code: payload.code },
+        select: { id: true },
       });
+
+      if (!existing) {
+        await prisma.requirement.create({ data: { ...payload, projectId } });
+        created++;
+      } else if (mode === "upsert") {
+        await prisma.requirement.update({ where: { id: existing.id }, data: payload });
+        updated++;
+      } else {
+        skipped++;
+      }
+    }
+
+    try {
+      await logActivity(prisma, {
+        req, projectId,
+        entityType: ActivityEntity.REQUIREMENT,
+        action: ActivityAction.IMPORT,
+        message: `Import CSV: ${created} creados, ${updated} actualizados`,
+        meta: { processed, created, updated, skipped, mode },
+      });
+      broadcast("requirements_imported", { projectId, processed, created, updated, skipped, mode });
+    } catch (e) {
+      console.warn("activity/sse import:", e?.message || e);
+    }
+
+    return res.json({ success: true, processed, created, updated, skipped });
+  } catch (e) {
+    console.error("requirements.importCsv error:", e);
+    return res.status(500).json({ success: false, message: "Error importando CSV" });
+  }
+};
+
+exports.bulkUpdate = async (req, res) => {
+  try {
+    const { error, value } = bulkUpdateQ.validate(req.body);
+    if (error) {
+      return res.status(400).json({ success: false, message: error.details[0].message });
+    }
+
+    const { projectId, items } = value;
+    const ok = await ensureProjectRole(prisma, req, res, projectId, "CONTRIBUTOR");
+    if (!ok) return;
+
+    let updated = 0;
+    for (const it of items) {
+      const patch = {};
+      if (it.code != null) patch.code = it.code;
+      if (it.title != null) patch.title = it.title;
+      if (it.description != null) patch.description = it.description;
+      if (it.priority) patch.priority = normalizePriority(it.priority) || it.priority;
+      if (it.status) patch.status = normalizeStatus(it.status) || it.status;
+      if (it.acceptanceCriteria != null) patch.acceptanceCriteria = it.acceptanceCriteria;
+
+      const r = await prisma.requirement.findFirst({
+        where: { id: it.id, projectId },
+        select: { id: true, code: true },
+      });
+      if (!r) continue;
+
+      await prisma.requirement.update({ where: { id: r.id }, data: patch });
+      updated++;
 
       try {
-        broadcast("report_pdf_ready", {
-          projectId: report.projectId,
-          reportId: report.id,
-          fileName: filename,
-          at: new Date().toISOString(),
+        await logActivity(prisma, {
+          req, projectId,
+          entityType: ActivityEntity.REQUIREMENT,
+          entityId: r.id,
+          action: ActivityAction.UPDATE,
+          message: `Bulk update: ${r.code || r.id}`,
+          meta: patch,
         });
-      } catch (e) {
-        console.warn("SSE broadcast failed:", e);
-      }
+      } catch {}
     }
 
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    if (updated > 0) {
+      broadcast("requirements_bulk_updated", { projectId, updated });
+    }
 
-    const readStream = fsSync.createReadStream(filePath);
-    readStream.pipe(res);
-    readStream.on("error", (err) => {
-      console.error("Stream error:", err);
-      if (!res.headersSent) {
-        res.status(500).json({ success: false, message: "Error leyendo archivo" });
-      }
-    });
+    return res.json({ success: true, updated });
   } catch (e) {
-    console.error("downloadPdf error:", e);
-    res.status(500).json({
-      success: false,
-      message: "Error descargando PDF",
-    });
+    console.error("requirements.bulkUpdate error:", e);
+    return res.status(500).json({ success: false, message: "Error en bulk update" });
   }
 };
 
-exports.viewPdf = async (req, res) => {
+exports.bulkDelete = async (req, res) => {
   try {
-    const report = await prisma.report.findUnique({
-      where: { id: req.params.id },
-    });
-
-    if (!report) {
-      return res.status(404).json({
-        success: false,
-        message: "Reporte no encontrado",
-      });
-    }
-
-    const project = await ensureProjectRole(
-      prisma,
-      req,
-      res,
-      report.projectId,
-      "VIEWER"
-    );
-    if (!project) return;
-
-    const filename = report.fileName || `coverage_${report.projectId}_${report.id}.pdf`;
-    const filePath = path.join(REPORTS_DIR, filename);
-
-    // Generar PDF si no existe
-    if (!fsSync.existsSync(filePath)) {
-      await ensureDir(REPORTS_DIR);
-      const html = renderCoverageHTML({
-        project,
-        metrics: report.reportData,
-        generatedAt: report.createdAt?.toISOString() || new Date().toISOString(),
-      });
-
-      await htmlToPdfFile(html, filePath);
-      await prisma.report.update({
-        where: { id: report.id },
-        data: { fileName: filename },
-      });
-
-      try {
-        broadcast("report_pdf_ready", {
-          projectId: report.projectId,
-          reportId: report.id,
-          fileName: filename,
-          at: new Date().toISOString(),
-        });
-      } catch (e) {
-        console.warn("SSE broadcast failed:", e);
-      }
-    }
-
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `inline; filename="${filename}"`);
-
-    const readStream = fsSync.createReadStream(filePath);
-    readStream.pipe(res);
-    readStream.on("error", (err) => {
-      console.error("Stream error:", err);
-      if (!res.headersSent) {
-        res.status(500).json({ success: false, message: "Error leyendo archivo" });
-      }
-    });
-  } catch (e) {
-    console.error("viewPdf error:", e);
-    res.status(500).json({
-      success: false,
-      message: "Error mostrando PDF",
-    });
-  }
-};
-
-exports.exportMatrixCsv = async (req, res) => {
-  try {
-    const { error, value } = projectQ.validate(req.query);
+    const { error, value } = bulkDeleteQ.validate(req.body);
     if (error) {
-      return res.status(400).json({
-        success: false,
-        message: error.details[0].message,
-      });
+      return res.status(400).json({ success: false, message: error.details[0].message });
     }
 
-    const { projectId } = value;
-    const ok = await ensureProjectRole(prisma, req, res, projectId, "VIEWER");
+    const { projectId, ids, hard } = value;
+    const requiredRole = hard ? "MAINTAINER" : "CONTRIBUTOR";
+    const ok = await ensureProjectRole(prisma, req, res, projectId, requiredRole);
     if (!ok) return;
 
-    const [requirements, tests, links] = await Promise.all([
-      prisma.requirement.findMany({
-        where: { projectId, deletedAt: null },
-        select: { id: true, code: true, title: true },
-        orderBy: { code: "asc" },
-      }),
-      prisma.test.findMany({
-        where: { projectId, deletedAt: null },
-        select: { id: true, name: true },
-        orderBy: { name: "asc" },
-      }),
-      prisma.traceability.findMany({
-        where: { projectId },
-        select: { requirementId: true, testId: true },
-      }),
-    ]);
-
-    const testIndex = new Map();
-    tests.forEach((t, i) => testIndex.set(t.id, i));
-
-    const linkSet = new Set(
-      links.map((l) => `${l.requirementId}|${l.testId}`)
-    );
-
-    const header = ["Requisito", ...tests.map((t) => t.name)];
-    const rows = requirements.map((r) => {
-      const coverage = Array(tests.length).fill("0");
-      tests.forEach((t, i) => {
-        if (linkSet.has(`${r.id}|${t.id}`)) {
-          coverage[i] = "1";
-        }
+    let deleted = 0;
+    for (const id of ids) {
+      const r = await prisma.requirement.findFirst({
+        where: { id, projectId },
+        select: { id: true, code: true },
       });
-      return [`${r.code} - ${r.title}`, ...coverage];
-    });
+      if (!r) continue;
 
-    const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
-    const csv = [header, ...rows]
-      .map((arr) => arr.map(esc).join(","))
-      .join("\n");
+      if (hard) {
+        await prisma.requirement.delete({ where: { id: r.id } });
+      } else {
+        await prisma.requirement.update({ where: { id: r.id }, data: { deletedAt: new Date() } });
+      }
 
-    const timestamp = new Date().toISOString().slice(0, 10);
-    res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="matrix_${projectId}_${timestamp}.csv"`
-    );
-    res.send("\uFEFF" + csv);
-  } catch (e) {
-    console.error("exportMatrixCsv error:", e);
-    res.status(500).json({
-      success: false,
-      message: "Error exportando CSV",
-    });
-  }
-};
+      deleted++;
 
-exports.exportMatrixPdf = async (req, res) => {
-  try {
-    const { error, value } = projectQ.validate(req.query);
-    if (error) {
-      return res.status(400).json({
-        success: false,
-        message: error.details[0].message,
-      });
+      try {
+        await logActivity(prisma, {
+          req, projectId,
+          entityType: ActivityEntity.REQUIREMENT,
+          entityId: r.id,
+          action: ActivityAction.DELETE,
+          message: `${hard ? "PURGE" : "Soft-delete"} (bulk): ${r.code || r.id}`,
+        });
+      } catch {}
     }
 
-    const { projectId } = value;
-    const project = await ensureProjectRole(prisma, req, res, projectId, "VIEWER");
-    if (!project) return;
-
-    const [requirements, tests, links] = await Promise.all([
-      prisma.requirement.findMany({
-        where: { projectId, deletedAt: null },
-        select: { id: true, code: true, title: true },
-        orderBy: { code: "asc" },
-      }),
-      prisma.test.findMany({
-        where: { projectId, deletedAt: null },
-        select: { id: true, name: true },
-        orderBy: { name: "asc" },
-      }),
-      prisma.traceability.findMany({
-        where: { projectId },
-        select: { requirementId: true, testId: true },
-      }),
-    ]);
-
-    const html = renderMatrixHTML({
-      project,
-      requirements,
-      tests,
-      links,
-      generatedAt: new Date().toISOString(),
-    });
-
-    const buffer = await htmlToPdfBuffer(html);
-
-    const inline = String(req.query.inline || "0") === "1";
-    const timestamp = new Date().toISOString().slice(0, 10);
-    const filename = `matrix_${projectId}_${timestamp}.pdf`;
-
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader(
-      "Content-Disposition",
-      `${inline ? "inline" : "attachment"}; filename="${filename}"`
-    );
-    res.send(buffer);
-  } catch (e) {
-    console.error("exportMatrixPdf error:", e);
-    res.status(500).json({
-      success: false,
-      message: "Error exportando matriz PDF",
-    });
-  }
-};
-
-exports.coverageMetrics = async (req, res) => {
-  try {
-    const { error, value } = projectQ.validate(req.query);
-    if (error) {
-      return res.status(400).json({
-        success: false,
-        message: error.details[0].message,
-      });
+    if (deleted > 0) {
+      broadcast("requirements_bulk_deleted", { projectId, deleted, mode: hard ? "hard" : "soft" });
     }
 
-    const project = await ensureProjectRole(
-      prisma,
-      req,
-      res,
-      value.projectId,
-      "VIEWER"
-    );
-    if (!project) return;
-
-    const metrics = await computeCoverage(value.projectId);
-
-    return res.json({
-      success: true,
-      data: {
-        project: { id: project.id, name: project.name },
-        metrics,
-      },
-    });
+    return res.json({ success: true, deleted, mode: hard ? "hard" : "soft" });
   } catch (e) {
-    console.error("coverageMetrics error:", e);
-    return res.status(500).json({
-      success: false,
-      message: "Error obteniendo métricas",
-    });
+    console.error("requirements.bulkDelete error:", e);
+    return res.status(500).json({ success: false, message: "Error en bulk delete" });
   }
 };

@@ -96,4 +96,7 @@ router.post("/:id/restore", ctrl.restore);
 /**
  * @route DELETE /api/requirements/:id/purge
  * @desc Elimina permanentemente un requisito (hard delete)
+ * @
  */
+
+module.exports = router;

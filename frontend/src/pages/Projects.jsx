@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import api from "../api/client";
-import Pagination from "../components/Pagination";
-import { useToast } from "../context/ToastContext";
+import DataTable from "../components/DataTable";
 import EmailVerifyBanner from "../components/EmailVerifyBanner";
+import Pagination from "../components/Pagination";
 import { useAuth } from "../context/AuthContext";
+import { useToast } from "../context/ToastContext";
 
 export default function Projects() {
   const { user } = useAuth();
@@ -45,6 +46,8 @@ export default function Projects() {
       const status = err?.response?.status;
       if (status && status >= 400) {
         toast.error("No se pudieron cargar los proyectos");
+      } else {
+        toast.error("Error de conexión al cargar proyectos");
       }
     } finally {
       setLoading(false);
@@ -135,38 +138,18 @@ export default function Projects() {
           >
             Requisitos
           </Link>
-          <Link
-            to={`/projects/${p.id}/tests`}
-            className="px-3 py-1.5 text-sm rounded border"
-          >
-            Pruebas
-          </Link>
-          <Link
-            to={`/projects/${p.id}/reports`}
-            className="px-3 py-1.5 text-sm rounded border"
-          >
-            Reportes
-          </Link>
-          <Link
-            to={`/projects/${p.id}/coverage`}
-            className="px-3 py-1.5 text-sm rounded border"
-          >
-            Cobertura
-          </Link>
 
           {canManage(p) && (
             <>
               <button
                 onClick={() => startEdit(p)}
                 className="px-3 py-1.5 text-sm rounded border"
-                title="Editar"
               >
                 Editar
               </button>
               <button
                 onClick={() => removeProject(p.id)}
                 className="px-3 py-1.5 text-sm rounded border text-red-600 border-red-300"
-                title="Eliminar proyecto"
               >
                 Borrar
               </button>
@@ -267,11 +250,7 @@ export default function Projects() {
             {editingId ? "Guardar cambios" : "Crear"}
           </button>
           {editingId && (
-            <button
-              type="button"
-              onClick={cancelEdit}
-              className="px-4 py-2 border rounded"
-            >
+            <button type="button" onClick={cancelEdit} className="px-4 py-2 border rounded">
               Cancelar
             </button>
           )}
@@ -279,7 +258,29 @@ export default function Projects() {
       </form>
 
       {loading ? (
-        <div>Cargando…</div>
+        <div className="flex items-center justify-center py-12 text-gray-600">
+          <svg
+            className="animate-spin h-6 w-6 mr-3"
+            xmlns="http://www.w3.org/2000/svg"
+            fill="none"
+            viewBox="0 0 24 24"
+          >
+            <circle
+              className="opacity-25"
+              cx="12"
+              cy="12"
+              r="10"
+              stroke="currentColor"
+              strokeWidth="4"
+            ></circle>
+            <path
+              className="opacity-75"
+              fill="currentColor"
+              d="M4 12a8 8 0 018-8v4l3-3-3-3v4a8 8 0 018 8h-4l3 3-3 3h4a8 8 0 01-8 8v-4l-3 3 3 3v-4a8 8 0 01-8-8z"
+            />
+          </svg>
+          <span>Cargando proyectos…</span>
+        </div>
       ) : items.length === 0 ? (
         <EmptyState />
       ) : (

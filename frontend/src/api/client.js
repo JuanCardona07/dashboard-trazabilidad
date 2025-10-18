@@ -1,6 +1,12 @@
 import axios from "axios";
 
-const BASE_URL = import.meta.env.VITE_API_URL ?? "/api";
+const rawBase = import.meta.env.VITE_API_URL ?? "http://localhost:5000";
+const normalizedBase = rawBase.replace(/\/$/, "");
+const baseWithApi = normalizedBase.endsWith("/api")
+  ? normalizedBase
+  : `${normalizedBase}/api`;
+
+const BASE_URL = baseWithApi;
 
 const api = axios.create({
   baseURL: BASE_URL,
@@ -17,8 +23,13 @@ export function setAccessToken(t) {
 }
 
 api.interceptors.request.use((config) => {
+  if (config && typeof config.url === "string"){
+    config.url = config.url.replace(/^\/api/, "");
+  }
+
   const t = getAccessToken();
-  if (t && !config.headers.Authorization) {
+  if (t && !(config.headers && config.headers.Authorization)) {
+    if (!config.headers) config.headers = {};
     config.headers.Authorization = `Bearer ${t}`;
   }
   return config;
@@ -28,26 +39,22 @@ let isRefreshing = false;
 let failedQueue = [];
 
 const processQueue = (error, token = null) => {
-  failedQueue.forEach((p) => {
-    if (error) p.reject(error);
-    else p.resolve(token);
+  failedQueue.forEach((prom) => {
+    if (error) prom.reject(error);
+    else prom.resolve(token);
   });
   failedQueue = [];
 };
 
 api.interceptors.response.use(
-  (resp) => resp,
+  (response) => response,
   async (error) => {
     const originalRequest = error.config;
-
     if (!error.response) return Promise.reject(error);
 
-    const { status, headers } = error.response;
+    const { status } = error.response;
 
     if (status === 401 && !originalRequest._retry) {
-      const tokenExpiredAt = headers["x-token-expired-at"] || null;
-
-      // Si ya hay refresh en curso, encolamos y esperamos
       if (isRefreshing) {
         return new Promise((resolve, reject) => {
           failedQueue.push({
@@ -68,17 +75,27 @@ api.interceptors.response.use(
       isRefreshing = true;
 
       try {
-        const refreshResp = await axios.post(`${BASE_URL}/auth/refresh`, {}, { withCredentials: true });
-        const newToken = refreshResp?.data?.data?.accessToken || refreshResp?.data?.accessToken;
+        const refreshUrl = `${BASE_URL.replace(/\/$/,"")}/auth/refresh`;
+        const refreshResp = await axios.post(refreshUrl, {}, { withCredentials: true, timeout: 15000 });
+
+        const newToken =
+          refreshResp?.data?.data?.accessToken ||
+          refreshResp?.data?.accessToken ||
+          refreshResp?.data?.data?.token ||
+          refreshResp?.data?.token ||
+          null;
 
         if (newToken) {
+          // Guardar y aplicar token
           setAccessToken(newToken);
           api.defaults.headers.common["Authorization"] = `Bearer ${newToken}`;
           originalRequest.headers.Authorization = `Bearer ${newToken}`;
+
           processQueue(null, newToken);
           return api(originalRequest);
         } else {
           processQueue(new Error("no_token"), null);
+          setAccessToken(null);
           window.dispatchEvent(new Event("auth:unauthorized"));
           return Promise.reject(error);
         }
