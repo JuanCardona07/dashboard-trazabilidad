@@ -149,12 +149,6 @@ export default function VerifyEmail() {
               </div>
               <div className="flex gap-2 mt-2">
                 <Link
-                  to="/"
-                  className="px-3 py-1 rounded border text-sm hover:bg-gray-50"
-                >
-                  Volver al inicio
-                </Link>
-                <Link
                   to={LOGIN_PATH}
                   className="px-3 py-1 rounded bg-gray-900 text-white text-sm"
                 >
@@ -187,12 +181,9 @@ export default function VerifyEmail() {
             {busy ? "Enviando…" : "Enviar enlace"}
           </button>
 
-          <div className="flex justify-between items-center">
+          <div className="flex justify-end items-center">
             <Link to={LOGIN_PATH} className="text-sm underline">
               Volver a iniciar sesión
-            </Link>
-            <Link to="/" className="text-sm text-gray-600">
-              Volver al inicio
             </Link>
           </div>
         </form>
@@ -225,12 +216,9 @@ export default function VerifyEmail() {
             {busy ? "Actualizando…" : "Actualizar contraseña"}
           </button>
 
-          <div className="flex justify-between items-center">
+          <div className="flex justify-end items-center">
             <Link to={LOGIN_PATH} className="text-sm underline">
               Volver a iniciar sesión
-            </Link>
-            <Link to="/" className="text-sm text-gray-600">
-              Volver al inicio
             </Link>
           </div>
         </form>

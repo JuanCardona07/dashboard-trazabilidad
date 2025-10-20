@@ -1,3 +1,5 @@
+// controllers/authController.js
+
 const jwt = require("jsonwebtoken");
 const Joi = require("joi");
 const bcrypt = require("bcryptjs");
@@ -5,7 +7,11 @@ const crypto = require("crypto");
 const { sendMail } = require("../utils/email");
 const prisma = require("../prismaClient");
 
-// Schemas de validación
+const dns = require("dns").promises;
+
+// -----------------------------
+// Config / Schemas
+// -----------------------------
 const registerSchema = Joi.object({
   email: Joi.string().email().required(),
   password: Joi.string().min(8).required(),
@@ -29,6 +35,9 @@ const resetSchema = Joi.object({
   newPassword: Joi.string().min(8).required(),
 });
 
+// -----------------------------
+// Token helpers
+// -----------------------------
 const generateToken = (userId, email, role) => {
   return jwt.sign({ sub: userId, email, role }, process.env.JWT_SECRET, {
     expiresIn: process.env.JWT_EXPIRES_IN || "24h",
@@ -46,7 +55,7 @@ async function createToken(userId, type, minutes = 60) {
   });
 
   await prisma.token.create({
-    data: { userId, type, tokenHash, expiresAt }
+    data: { userId, type, tokenHash, expiresAt },
   });
   return raw;
 }
@@ -92,6 +101,134 @@ function appBaseUrl() {
   );
 }
 
+// -----------------------------
+// Email suggestion helper (lightweight replacement para mailcheck)
+// -----------------------------
+const COMMON_DOMAINS = [
+  "gmail.com",
+  "hotmail.com",
+  "yahoo.com",
+  "outlook.com",
+  "live.com",
+  "icloud.com",
+  "proton.me",
+  "edu.co",
+  "hotmail.co",
+  "yahoo.com.co",
+  "gmail.com.co",
+  "hotmail.com.co",
+];
+
+const COMMON_TLDS = ["com", "net", "org", "co", "es", "io", "dev", "me", "app"];
+
+/** Distancia de Levenshtein (iterativa, O(n*m)) */
+function levenshtein(a = "", b = "") {
+  if (a === b) return 0;
+  const al = a.length;
+  const bl = b.length;
+  if (al === 0) return bl;
+  if (bl === 0) return al;
+
+  const v0 = new Array(bl + 1);
+  const v1 = new Array(bl + 1);
+
+  for (let j = 0; j <= bl; j++) v0[j] = j;
+
+  for (let i = 0; i < al; i++) {
+    v1[0] = i + 1;
+    for (let j = 0; j < bl; j++) {
+      const cost = a[i] === b[j] ? 0 : 1;
+      v1[j + 1] = Math.min(v1[j] + 1, v0[j + 1] + 1, v0[j] + cost);
+    }
+    for (let j = 0; j <= bl; j++) v0[j] = v1[j];
+  }
+  return v1[bl];
+}
+
+/**
+ * Devuelve una sugerencia de email (ej: 'juan@gmail.com') o null
+ * Basado en coincidencia con dominios comunes y corrección de TLD.
+ */
+async function getMailSuggestion(email) {
+  try {
+    if (!email || typeof email !== "string") return null;
+    const at = email.indexOf("@");
+    if (at === -1) return null;
+
+    const local = email.slice(0, at);
+    const domain = email.slice(at + 1).toLowerCase();
+
+    // comparar con dominios comunes
+    let best = { candidate: null, dist: Infinity };
+    for (const d of COMMON_DOMAINS) {
+      const dist = levenshtein(domain, d);
+      if (dist < best.dist) best = { candidate: d, dist };
+    }
+
+    if (best.candidate && best.dist > 0 && best.dist <= 2) {
+      return `${local}@${best.candidate}`;
+    }
+
+    // intentar solo corrección de tld
+    const lastDot = domain.lastIndexOf(".");
+    if (lastDot !== -1) {
+      const namePart = domain.slice(0, lastDot);
+      const tldPart = domain.slice(lastDot + 1);
+      let bestTld = { tld: null, dist: Infinity };
+      for (const t of COMMON_TLDS) {
+        const d = levenshtein(tldPart, t);
+        if (d < bestTld.dist) bestTld = { tld: t, dist: d };
+      }
+      if (bestTld.tld && bestTld.dist > 0 && bestTld.dist <= 1) {
+        return `${local}@${namePart}.${bestTld.tld}`;
+      }
+    }
+
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// -----------------------------
+// DNS check for domain (MX / A / AAAA fallback)
+// -----------------------------
+async function extractDomainFromEmail(email) {
+  if (!email || typeof email !== "string") return null;
+  const idx = email.lastIndexOf("@");
+  if (idx === -1) return null;
+  return email.slice(idx + 1).toLowerCase();
+}
+
+async function domainHasMailExchange(domain) {
+  if (!domain) return false;
+  try {
+    const mx = await dns.resolveMx(domain);
+    if (mx && mx.length > 0) return true;
+  } catch (e) {
+    /* ignore */
+  }
+
+  try {
+    const a = await dns.resolve(domain);
+    if (a && a.length > 0) return true;
+  } catch (e) {
+    /* ignore */
+  }
+
+  try {
+    const a6 = await dns.resolve6(domain);
+    if (a6 && a6.length > 0) return true;
+  } catch (e) {
+    /* ignore */
+  }
+
+  return false;
+}
+
+// -----------------------------
+// Controllers
+// -----------------------------
 const register = async (req, res) => {
   try {
     const { error, value } = registerSchema.validate(req.body);
@@ -105,6 +242,36 @@ const register = async (req, res) => {
 
     const { email, password, firstName, lastName, role } = value;
 
+    // sugerencia de typo en email
+    const suggestion = await getMailSuggestion(email);
+    if (suggestion && suggestion.toLowerCase() !== email.toLowerCase()) {
+      // Opcional: cambiar esto para solo advertir en vez de bloquear
+      return res.status(400).json({
+        success: false,
+        message:
+          "¿Quizás quisiste decir otro correo? Confirma la dirección antes de continuar.",
+        suggestion,
+      });
+    }
+
+    // validar dominio mediante DNS (MX/A/AAAA)
+    const domain = await extractDomainFromEmail(email);
+    if (!domain) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Email inválido: dominio no encontrado" });
+    }
+
+    const domainOk = await domainHasMailExchange(domain);
+    if (!domainOk) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "El dominio del email no parece válido (no tiene registros MX/A/AAAA). Revisa que esté bien escrito.",
+      });
+    }
+
+    // verificar si el usuario ya existe
     const existingUser = await prisma.user.findUnique({ where: { email } });
     if (existingUser) {
       return res
@@ -329,7 +496,7 @@ const sendVerification = async (req, res) => {
     if (me.emailVerifiedAt) {
       return res.json({
         success: true,
-        message: "Email ya verificado"
+        message: "Email ya verificado",
       });
     }
 

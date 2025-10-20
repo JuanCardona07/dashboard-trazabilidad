@@ -33,9 +33,13 @@ export default function Projects() {
   const load = async () => {
     setLoading(true);
     try {
-      const { data } = await api.get("/projects", {
-        params: { page, pageSize, search: search || undefined },
-      });
+      const params = {
+        page,
+        ...(pageSize > 0 ? { pageSize } : {}),
+        search: search || undefined,
+      };
+
+      const { data } = await api.get("/projects", { params });
 
       const rows = Array.isArray(data?.data) ? data.data : [];
       const pg = data?.pagination ?? null;
@@ -110,6 +114,14 @@ export default function Projects() {
     }
   };
 
+  const cyclePageSize = () => {
+    const sizes = [10, 20, 50, 0];
+    const idx = sizes.indexOf(pageSize);
+    const next = sizes[(idx + 1) % sizes.length];
+    setPageSize(next);
+    setPage(1);
+  };
+
   const columns = [
     { key: "name", header: "Nombre", className: "w-1/4 font-medium" },
     { key: "description", header: "Descripción" },
@@ -162,7 +174,6 @@ export default function Projects() {
 
   const EmptyState = () => (
     <div className="border rounded-2xl p-10 text-center bg-white">
-      <div className="text-3xl mb-2">😶</div>
       <h2 className="text-xl font-semibold mb-1">Aún no hay proyectos</h2>
       <p className="text-gray-600 mb-4">
         Crea tu primer proyecto para comenzar a gestionar requisitos y pruebas.
@@ -188,18 +199,16 @@ export default function Projects() {
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
           />
-          <select
-            className="border rounded px-3 py-2"
-            value={pageSize}
-            onChange={(e) => {
-              setPageSize(Number(e.target.value));
-              setPage(1);
-            }}
+
+          <button
+            type="button"
+            onClick={cyclePageSize}
+            className="border rounded px-3 py-1.5 text-sm"
+            title="Cambiar cantidad por página"
           >
-            <option value={10}>10</option>
-            <option value={20}>20</option>
-            <option value={50}>50</option>
-          </select>
+            {pageSize === 0 ? "Mostrar: todo" : `Mostrar: ${pageSize}`}
+          </button>
+
           <button
             onClick={onApplyFilters}
             className="px-3 py-1.5 rounded border"
@@ -250,7 +259,11 @@ export default function Projects() {
             {editingId ? "Guardar cambios" : "Crear"}
           </button>
           {editingId && (
-            <button type="button" onClick={cancelEdit} className="px-4 py-2 border rounded">
+            <button
+              type="button"
+              onClick={cancelEdit}
+              className="px-4 py-2 border rounded"
+            >
               Cancelar
             </button>
           )}
